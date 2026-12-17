@@ -25,8 +25,10 @@ namespace mgard_x_160 {
 //   signature(8) | uncompressed_total:size_t | chunk_size:size_t |
 //   nchunks:size_t | comp_bytes[nchunks]:size_t | packed_bytes:size_t |
 //   packed[]
-// comp_bytes[] is the per-chunk compressed length; Decompress exclusive-scans
-// it to recover each chunk's offset into packed[] (same trick as BlockDelta).
+// comp_bytes[] is the per-chunk compressed length.
+//
+// In this MGARD 1.6.0 compatibility tree, Decompress instead reads the nvCOMP
+// 2.x LZ4 container that MGARD 1.6.x wrote (see Decompress).
 template <typename DeviceType> class LZ4 {
 public:
   LZ4() : initialized(false) {}
@@ -195,6 +197,25 @@ public:
     }
   }
 
+  // MGARD 1.6.x compressed Huffman+LZ4 with NVIDIA nvCOMP 2.x's high-level
+  // LZ4Manager, so its LZ4 stream is an nvCOMP container rather than the
+  // container written by Compress above. Decompress parses that container on
+  // the host and decodes its chunks -- standard LZ4 blocks -- with the same
+  // per-chunk decoders. nvCOMP 2.x container layout (offsets in bytes):
+  //   CommonHeader (64 bytes):
+  //      0 magic_number:u32        4 major_version:u8   5 minor_version:u8
+  //      6 format:u8 (0 = LZ4)     8 comp_data_size:u64
+  //     16 decomp_data_size:u64   24 num_chunks:u64
+  //     48 uncomp_chunk_size:u64  56 comp_data_offset:u32
+  //   LZ4FormatSpecHeader (4 bytes): data_type
+  //   (padding to 8 bytes)
+  //   comp_chunk_offsets[num_chunks]:u64 | comp_chunk_sizes[num_chunks]:u64 |
+  //   comp_chunk_checksums[num_chunks]:u32 |
+  //   decomp_chunk_checksums[num_chunks]:u32 |
+  //   compressed chunks (comp_data_size bytes, at comp_data_offset)
+  // Chunk c decompresses to bytes [c * uncomp_chunk_size, ...) of the output,
+  // and starts at comp_data_offset + comp_chunk_offsets[c] in the container.
+  // Chunks are not stored in order (nvCOMP assigns offsets with atomicAdd).
   void Decompress(Array<1, Byte, DeviceType> &data, int queue_idx) {
     Timer timer;
     if (log::level & log::TIME) {
@@ -203,50 +224,66 @@ public:
     }
 
     // Snapshot the compressed input; `data` is reused as the output.
-    input_data.resize({data.shape(0)}, queue_idx);
+    SIZE container_size = data.shape(0);
+    input_data.resize({container_size}, queue_idx);
     MemoryManager<DeviceType>::Copy1D(input_data.data(), data.data(),
-                                      data.shape(0), queue_idx);
-    SubArray<1, Byte, DeviceType> in_subarray(input_data);
+                                      container_size, queue_idx);
 
-    // Parse header. comp_bytes_ptr / packed_ptr are zero-copy into in_subarray.
-    SIZE byte_offset = 0;
-    Byte *sig = signature_verify;
-    DeserializeArray<Byte>(in_subarray, sig, kSignatureLen, byte_offset, false,
-                           queue_idx);
-    size_t *n_ptr = &n, *chunk_ptr = &chunk_size_runtime,
-           *nchunks_ptr = &nchunks, *packed_ptr_sz = &packed_bytes;
-    DeserializeArray<size_t>(in_subarray, n_ptr, 1, byte_offset, false,
-                             queue_idx);
-    DeserializeArray<size_t>(in_subarray, chunk_ptr, 1, byte_offset, false,
-                             queue_idx);
-    DeserializeArray<size_t>(in_subarray, nchunks_ptr, 1, byte_offset, false,
-                             queue_idx);
+    // Parse and validate the nvCOMP CommonHeader.
+    if (container_size < kNvcompHeaderSize)
+      throw std::runtime_error("nvCOMP LZ4 container is truncated.");
+    Byte header[kNvcompHeaderSize];
+    MemoryManager<DeviceType>::Copy1D(header, input_data.data(),
+                                      kNvcompHeaderSize, queue_idx);
     DeviceRuntime<DeviceType>::SyncQueue(queue_idx);
-    for (int i = 0; i < kSignatureLen; i++)
-      if (signature_verify[i] != signature[i])
-        throw std::runtime_error("LZ4 signature mismatch.");
+    uint8_t major_version = header[4], format = header[6];
+    uint64_t comp_data_size, decomp_data_size, num_chunks, uncomp_chunk_size;
+    uint32_t comp_data_offset;
+    std::memcpy(&comp_data_size, header + 8, sizeof(uint64_t));
+    std::memcpy(&decomp_data_size, header + 16, sizeof(uint64_t));
+    std::memcpy(&num_chunks, header + 24, sizeof(uint64_t));
+    std::memcpy(&uncomp_chunk_size, header + 48, sizeof(uint64_t));
+    std::memcpy(&comp_data_offset, header + 56, sizeof(uint32_t));
+    if (major_version != 2 || format != kNvcompFormatLZ4)
+      throw std::runtime_error("unsupported nvCOMP LZ4 container (nvCOMP " +
+                               std::to_string(major_version) + ".x, format " +
+                               std::to_string(format) + ").");
+    // The chunk tables (24 bytes per chunk) sit between the headers and the
+    // compressed chunks; they start at the first 8-byte boundary after them.
+    const uint64_t table_size = num_chunks * 24;
+    const uint64_t tables_start = (kNvcompHeaderSize + 7) / 8 * 8;
+    if (uncomp_chunk_size == 0 ||
+        num_chunks !=
+            (decomp_data_size + uncomp_chunk_size - 1) / uncomp_chunk_size ||
+        comp_data_offset != tables_start + table_size ||
+        comp_data_offset + comp_data_size > container_size)
+      throw std::runtime_error("corrupted nvCOMP LZ4 container header.");
 
-    size_t *comp_bytes_ptr = nullptr;
-    DeserializeArray<size_t>(in_subarray, comp_bytes_ptr, nchunks, byte_offset,
-                             true, queue_idx); // zero-copy device pointer
-    DeserializeArray<size_t>(in_subarray, packed_ptr_sz, 1, byte_offset, false,
-                             queue_idx);
+    // Read the per-chunk offsets and sizes; every chunk must lie inside the
+    // compressed data region.
+    std::vector<uint64_t> chunk_tables(2 * num_chunks);
+    MemoryManager<DeviceType>::Copy1D(
+        (Byte *)chunk_tables.data(), input_data.data() + tables_start,
+        2 * num_chunks * sizeof(uint64_t), queue_idx);
     DeviceRuntime<DeviceType>::SyncQueue(queue_idx);
-    Byte *packed_ptr = nullptr;
-    DeserializeArray<Byte>(in_subarray, packed_ptr, packed_bytes, byte_offset,
-                           true, queue_idx);
+    for (uint64_t c = 0; c < num_chunks; c++) {
+      uint64_t offset = chunk_tables[c], size = chunk_tables[num_chunks + c];
+      if (offset > comp_data_size || size > comp_data_size - offset)
+        throw std::runtime_error("corrupted nvCOMP LZ4 chunk table.");
+    }
 
-    SubArray<1, size_t, DeviceType> comp_bytes_subarray({(SIZE)nchunks},
-                                                        comp_bytes_ptr);
+    n = decomp_data_size;
+    nchunks = num_chunks;
+    chunk_size_runtime = uncomp_chunk_size;
+    packed_bytes = comp_data_size;
+    byte_offset_array.resize({(SIZE)nchunks}, queue_idx);
+    MemoryManager<DeviceType>::Copy1D(byte_offset_array.data(),
+                                      (size_t *)chunk_tables.data(), nchunks,
+                                      queue_idx);
     SubArray<1, size_t, DeviceType> byte_offset_subarray(
-        {(SIZE)nchunks + 1}, byte_offset_array.data());
-    SubArray<1, Byte, DeviceType> packed_subarray({(SIZE)packed_bytes},
-                                                  packed_ptr);
-
-    // Rebuild per-chunk offsets into packed[] from the stored sizes.
-    DeviceCollective<DeviceType>::ScanSumExtended(
-        (SIZE)nchunks, comp_bytes_subarray, byte_offset_subarray,
-        scan_workspace, true, queue_idx);
+        {(SIZE)nchunks}, byte_offset_array.data());
+    SubArray<1, Byte, DeviceType> packed_subarray(
+        {(SIZE)packed_bytes}, input_data.data() + comp_data_offset);
 
     data.resize({(SIZE)n}, queue_idx);
     SubArray<1, Byte, DeviceType> out_subarray(data);
@@ -312,6 +349,9 @@ public:
   size_t chunk_size_runtime = 0; // chunk_size read back on Decompress
 
 private:
+  // nvCOMP 2.x CommonHeader (64 bytes) + LZ4FormatSpecHeader (4 bytes).
+  static constexpr SIZE kNvcompHeaderSize = 68;
+  static constexpr uint8_t kNvcompFormatLZ4 = 0;
   static constexpr int kSignatureLen = 8;
   Byte signature[8] = {'M', 'G', 'X', 'L', 'Z', '4', 'P', '\0'};
   Byte signature_verify[8] = {0};
