@@ -683,13 +683,6 @@ enum compress_status_type
 decompress(std::vector<SIZE> shape, const void *compressed_data,
            size_t compressed_size, void *&decompressed_data, Config config,
            bool output_pre_allocated) {
-  // MGARD 1.6.0 wrote Huffman+LZ4 with NVIDIA nvCOMP's LZ4 format, which this
-  // build does not depend on (its LZ4 backend is a different, portable format).
-  if (config.lossless == lossless_type::Huffman_LZ4) {
-    log::err("Huffman+LZ4 data compressed by MGARD 1.6.0 (nvCOMP LZ4) is not "
-             "supported.");
-    return compress_status_type::Failure;
-  }
   if (config.compressor == compressor_type::MGARD) {
     if (config.decomposition != decomposition_type::Hybrid) {
       return general_decompress<D, T, DeviceType, Compressor<D, T, DeviceType>>(

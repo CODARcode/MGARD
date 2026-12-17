@@ -93,7 +93,7 @@ Data compressed by MGARD 1.7.0 uses a different format from MGARD 1.6.x (hierarc
 * **Compressed by 1.7.0:** decompressed by the 1.7.0 pipeline.
 * **Compressed by 1.6.x or earlier:** decompressed by a separate pipeline that reproduces the MGARD 1.6.0 decompressor, which is built by default (```MGARD_ENABLE_DATA_COMPATIBILITY=ON```). The result is the same as decompressing with MGARD 1.6.0 (bit-identical on CPUs). If MGARD-X is built with ```-DMGARD_ENABLE_DATA_COMPATIBILITY=OFF```, decompression returns ```mgard_x::compress_status_type::DataCompatibilityNotEnabledFailure```.
 
-This is transparent to users: the same CLI and high-level APIs decompress both formats, and decompression needs no extra configuration. Compression always produces the 1.7.0 format. Data compressed by MGARD 1.6.x with the variable-size domain decomposition (```domain_decomposition_type::Variable```) is not supported, because its block sizes are not recorded in the header.
+This is transparent to users: the same CLI and high-level APIs decompress both formats, and decompression needs no extra configuration. Compression always produces the 1.7.0 format. Huffman+LZ4 data written by MGARD 1.6.x, which used NVIDIA nvCOMP's LZ4 format, is decoded by the built-in LZ4 implementation, so it decompresses without nvCOMP and on every backend, not only CUDA. Data compressed by MGARD 1.6.x with the variable-size domain decomposition (```domain_decomposition_type::Variable```) is not supported, because its block sizes are not recorded in the header.
 
 ## Control Errors
 MGARD can bound errors in various types of norm:
